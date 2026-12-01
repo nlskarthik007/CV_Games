@@ -1,5 +1,5 @@
 .venv/
 __pycache__/
 *.pyc
-*.task
-vault_leaderboard.json
+models/
+arcade_scores.json

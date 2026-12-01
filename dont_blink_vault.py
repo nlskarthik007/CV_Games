@@ -1,3 +1,4 @@
+from collections import deque
 import json
 import math
 import os
@@ -24,18 +25,26 @@ POSE_MODEL_URL = (
     "pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task"
 )
 
+# --- Game & Stricter Red-Mode Sensor Tuning ---
+TARGET_W, TARGET_H = 1280, 720
 ROUND_DURATION = 35.0
-BLINK_THRESHOLD = 0.48
-MOVE_THRESHOLD = 0.032
+BLINK_THRESHOLD = 0.42       # Baseline-adjusted blink score (stricter)
+MOVE_THRESHOLD = 0.16        # Max single-joint drift in shoulder-width units
+WATCH_GRACE_SEC = 0.30       # Tighter settle window after red eye locks on
+BLINK_CONFIRM_FRAMES = 2     # Catches fast blinks cleanly
+MOVE_CONFIRM_FRAMES = 3      # Filters single-frame pose noise
+FACE_LOST_MAX_FRAMES = 8     # Anti-cheat: hiding face during RED triggers alarm
+POSE_EMA_ALPHA = 0.55        # Smoothing factor for pose landmarks
 
-# Colors (BGR)
-C_GREEN = (120, 255, 80)
-C_CYAN = (255, 225, 60)
+# --- Cyberpunk Tactical Palette (BGR) ---
+C_GREEN = (110, 255, 90)
+C_CYAN = (255, 225, 45)
 C_AMBER = (0, 195, 255)
 C_RED = (55, 55, 255)
 C_GOLD = (40, 215, 255)
-C_WHITE = (245, 248, 255)
-C_DARK = (16, 18, 26)
+C_WHITE = (242, 248, 255)
+C_DIM = (110, 125, 145)
+C_DARK = (12, 16, 24)
 
 
 def ensure_models():
@@ -79,11 +88,10 @@ class Particle:
     def update(self, dt):
         if self.target is not None:
             tx, ty = self.target
-            dx, dy = tx - self.x, ty - self.y
-            self.vx += dx * 4.5 * dt
-            self.vy += dy * 4.5 * dt
-            self.vx *= 0.92
-            self.vy *= 0.92
+            self.vx += (tx - self.x) * 4.8 * dt
+            self.vy += (ty - self.y) * 4.8 * dt
+            self.vx *= 0.91
+            self.vy *= 0.91
         else:
             self.vy += 260.0 * dt
         self.x += self.vx * dt
@@ -100,7 +108,6 @@ class FloatingText:
         self.color = color
         self.scale = scale
         self.life = life
-        self.max_life = life
 
     def update(self, dt):
         self.y -= 65.0 * dt
@@ -109,132 +116,214 @@ class FloatingText:
 
 
 def build_vignette_mask(w, h):
-    kx = cv2.getGaussianKernel(w, w * 0.42)
-    ky = cv2.getGaussianKernel(h, h * 0.42)
+    kx = cv2.getGaussianKernel(w, w * 0.44)
+    ky = cv2.getGaussianKernel(h, h * 0.44)
     mask = ky @ kx.T
     mask = mask / mask.max()
-    mask = np.clip(0.38 + 0.62 * mask, 0.0, 1.0)
+    mask = np.clip(0.35 + 0.65 * mask, 0.0, 1.0)
     return mask[:, :, None].astype(np.float32)
 
 
-def draw_glass_panel(img, x1, y1, x2, y2, border_color, alpha=0.68, corner=14):
+def draw_chamfer_panel(img, glow, x1, y1, x2, y2, border_color, alpha=0.74, cut=14):
     h, w = img.shape[:2]
     x1, y1 = max(0, x1), max(0, y1)
-    x2, y2 = min(w, x2), min(h, y2)
-    if x2 <= x1 or y2 <= y1:
+    x2, y2 = min(w - 1, x2), min(h - 1, y2)
+    if x2 <= x1 + cut * 2 or y2 <= y1 + cut * 2:
         return
-    roi = img[y1:y2, x1:x2]
-    dark = np.full_like(roi, C_DARK)
-    img[y1:y2, x1:x2] = cv2.addWeighted(roi, 1.0 - alpha, dark, alpha, 0)
 
-    # Tech corner brackets
-    cv2.rectangle(img, (x1, y1), (x2, y2), tuple(int(c * 0.45) for c in border_color), 1)
-    t = 2
-    # Top-left
-    cv2.line(img, (x1, y1), (x1 + corner, y1), border_color, t)
-    cv2.line(img, (x1, y1), (x1, y1 + corner), border_color, t)
-    # Top-right
-    cv2.line(img, (x2, y1), (x2 - corner, y1), border_color, t)
-    cv2.line(img, (x2, y1), (x2, y1 + corner), border_color, t)
-    # Bottom-left
-    cv2.line(img, (x1, y2), (x1 + corner, y2), border_color, t)
-    cv2.line(img, (x1, y2), (x1, y2 - corner), border_color, t)
-    # Bottom-right
-    cv2.line(img, (x2, y2), (x2 - corner, y2), border_color, t)
-    cv2.line(img, (x2, y2), (x2, y2 - corner), border_color, t)
+    pts = np.array([
+        [x1 + cut, y1],
+        [x2 - cut, y1],
+        [x2, y1 + cut],
+        [x2, y2 - cut],
+        [x2 - cut, y2],
+        [x1 + cut, y2],
+        [x1, y2 - cut],
+        [x1, y1 + cut],
+    ], dtype=np.int32)
+
+    roi = img[y1:y2 + 1, x1:x2 + 1]
+    mask = np.zeros(roi.shape[:2], dtype=np.uint8)
+    local_pts = pts - np.array([x1, y1])
+    cv2.fillPoly(mask, [local_pts], 255)
+
+    dark = np.full_like(roi, C_DARK)
+    blended = cv2.addWeighted(roi, 1.0 - alpha, dark, alpha, 0)
+    roi[mask == 255] = blended[mask == 255]
+
+    dim_col = tuple(int(c * 0.45) for c in border_color)
+    cv2.polylines(img, [pts], True, dim_col, 1, cv2.LINE_AA)
+    cv2.polylines(glow, [pts], True, tuple(int(c * 0.35) for c in border_color), 2, cv2.LINE_AA)
+
+    for i in (0, 2, 4, 6):
+        p_a = tuple(pts[i - 1])
+        p_b = tuple(pts[i])
+        cv2.line(img, p_a, p_b, border_color, 2, cv2.LINE_AA)
+        cv2.line(glow, p_a, p_b, border_color, 2, cv2.LINE_AA)
+
+
+def draw_tactical_chrome(canvas, glow, w, h, now, fps, frame_idx, accent):
+    for y in range(190, h - 120, 24):
+        tick_len = 14 if (y % 72 == 0) else 6
+        cv2.line(canvas, (10, y), (10 + tick_len, y), (65, 80, 95), 1)
+        cv2.line(canvas, (w - 10 - tick_len, y), (w - 10, y), (65, 80, 95), 1)
+
+    b = 26
+    for (cx, cy, dx, dy) in [(12, 12, 1, 1), (w - 12, 12, -1, 1), (12, h - 12, 1, -1), (w - 12, h - 12, -1, -1)]:
+        cv2.line(canvas, (cx, cy), (cx + dx * b, cy), accent, 2)
+        cv2.line(canvas, (cx, cy), (cx, cy + dy * b), accent, 2)
+
+    if int(now * 2.5) % 2 == 0:
+        cv2.circle(canvas, (30, 28), 5, C_RED, -1, cv2.LINE_AA)
+        cv2.circle(glow, (30, 28), 7, C_RED, -1, cv2.LINE_AA)
+    cv2.putText(canvas, f"REC // SEC-VAULT-09  |  FPS: {fps:04.1f}  |  FRM: {frame_idx:06d}",
+                (44, 33), cv2.FONT_HERSHEY_SIMPLEX, 0.44, C_DIM, 1, cv2.LINE_AA)
 
 
 def draw_cyber_eye(canvas, glow, cx, cy, phase, pupil_offset_x, lid_open, now):
-    # Color palette by phase
     if phase == "WATCH":
         core_col = C_RED
-        ring_col = (90, 90, 255)
+        ring_col = (100, 100, 255)
     elif phase == "WARNING":
         core_col = C_AMBER
-        ring_col = (80, 230, 255)
+        ring_col = (90, 235, 255)
     else:
         core_col = C_GREEN
-        ring_col = (160, 255, 130)
+        ring_col = (150, 255, 130)
 
-    # Mechanical outer housing
-    cv2.ellipse(canvas, (cx, cy), (168, 72), 0, 0, 360, (24, 26, 36), -1)
-    cv2.ellipse(canvas, (cx, cy), (168, 72), 0, 0, 360, (90, 100, 120), 2)
-    cv2.ellipse(glow, (cx, cy), (168, 72), 0, 0, 360, tuple(int(c * 0.45) for c in core_col), 3)
+    cv2.ellipse(canvas, (cx, cy), (176, 70), 0, 0, 360, (18, 22, 32), -1)
+    cv2.ellipse(canvas, (cx, cy), (176, 70), 0, 0, 360, (85, 100, 120), 2, cv2.LINE_AA)
+    cv2.ellipse(glow, (cx, cy), (176, 70), 0, 0, 360, tuple(int(c * 0.45) for c in core_col), 3, cv2.LINE_AA)
 
-    # Sclera (dark tech visor style)
-    open_ry = max(6, int(56 * lid_open))
-    cv2.ellipse(canvas, (cx, cy), (146, open_ry), 0, 0, 360, (32, 38, 48), -1)
+    for side in (-1, 1):
+        sx = cx + side * 195
+        cv2.line(canvas, (sx, cy - 18), (sx + side * 14, cy), ring_col, 2, cv2.LINE_AA)
+        cv2.line(canvas, (sx, cy + 18), (sx + side * 14, cy), ring_col, 2, cv2.LINE_AA)
+        cv2.line(glow, (sx, cy - 18), (sx + side * 14, cy), core_col, 2, cv2.LINE_AA)
+        cv2.line(glow, (sx, cy + 18), (sx + side * 14, cy), core_col, 2, cv2.LINE_AA)
+
+    open_ry = max(6, int(54 * lid_open))
+    cv2.ellipse(canvas, (cx, cy), (150, open_ry), 0, 0, 360, (24, 30, 42), -1)
 
     px = int(cx + pupil_offset_x)
     py = cy
 
-    # Rotating mechanical aperture ticks
-    spin = now * (4.5 if phase == "WATCH" else 1.4)
+    spin_a = now * (5.5 if phase == "WATCH" else 1.5)
+    spin_b = -now * 2.4
     for i in range(12):
-        ang = spin + i * (math.pi / 6.0)
-        r1, r2 = 34, 46
-        x1, y1 = int(px + math.cos(ang) * r1), int(py + math.sin(ang) * r1)
-        x2, y2 = int(px + math.cos(ang) * r2), int(py + math.sin(ang) * r2)
+        ang = spin_a + i * (math.pi / 6.0)
+        x1, y1 = int(px + math.cos(ang) * 34), int(py + math.sin(ang) * 34)
+        x2, y2 = int(px + math.cos(ang) * 48), int(py + math.sin(ang) * 48)
         if abs(y1 - cy) < open_ry and abs(y2 - cy) < open_ry:
             cv2.line(canvas, (x1, y1), (x2, y2), ring_col, 2, cv2.LINE_AA)
             cv2.line(glow, (x1, y1), (x2, y2), core_col, 2, cv2.LINE_AA)
 
-    # Iris & Pupil
-    iris_r = min(40, open_ry + 4)
+    for deg in range(0, 360, 90):
+        d = int(math.degrees(spin_b)) + deg
+        cv2.ellipse(canvas, (px, py), (54, min(54, open_ry)), 0, d, d + 35, ring_col, 1, cv2.LINE_AA)
+
+    iris_r = min(38, open_ry + 4)
     cv2.circle(canvas, (px, py), iris_r, core_col, -1, cv2.LINE_AA)
     cv2.circle(glow, (px, py), iris_r + 3, core_col, 4, cv2.LINE_AA)
-    cv2.circle(canvas, (px, py), max(4, int(iris_r * 0.45)), (10, 10, 16), -1, cv2.LINE_AA)
-    cv2.circle(canvas, (px - 10, py - 9), 5, C_WHITE, -1, cv2.LINE_AA)
+    cv2.circle(canvas, (px, py), max(4, int(iris_r * 0.44)), (8, 10, 16), -1, cv2.LINE_AA)
+    cv2.circle(canvas, (px - 9, py - 9), 5, C_WHITE, -1, cv2.LINE_AA)
 
-    # Eyelid shutters
-    shutter_y_top = cy - open_ry
-    shutter_y_bot = cy + open_ry
-    cv2.rectangle(canvas, (cx - 175, cy - 82), (cx + 175, shutter_y_top), C_DARK, -1)
-    cv2.rectangle(canvas, (cx - 175, shutter_y_bot), (cx + 175, cy + 82), C_DARK, -1)
-    cv2.line(canvas, (cx - 150, shutter_y_top), (cx + 150, shutter_y_top), ring_col, 2)
-    cv2.line(canvas, (cx - 150, shutter_y_bot), (cx + 150, shutter_y_bot), ring_col, 2)
+    top_y, bot_y = cy - open_ry, cy + open_ry
+    cv2.rectangle(canvas, (cx - 180, cy - 78), (cx + 180, top_y), C_DARK, -1)
+    cv2.rectangle(canvas, (cx - 180, bot_y), (cx + 180, cy + 78), C_DARK, -1)
+    cv2.line(canvas, (cx - 152, top_y), (cx + 152, top_y), ring_col, 2)
+    cv2.line(canvas, (cx - 152, bot_y), (cx + 152, bot_y), ring_col, 2)
     return (px, py)
 
 
-def draw_segmented_meter(canvas, glow, x, y, w, h, ratio, color, label, segments=16):
-    ratio = max(0.0, min(1.0, ratio))
-    cv2.putText(canvas, label, (x, y - 9), cv2.FONT_HERSHEY_SIMPLEX, 0.52, C_WHITE, 1, cv2.LINE_AA)
-    seg_w = (w - (segments - 1) * 4) // segments
-    filled = int(round(ratio * segments))
-    for i in range(segments):
-        sx = x + i * (seg_w + 4)
+def draw_biometric_widget(canvas, glow, x, y, w, h, history, value, threshold, color, title, unit_tag):
+    draw_chamfer_panel(canvas, glow, x, y, x + w, y + h, color, alpha=0.78, cut=12)
+
+    ratio = min(1.35, value / max(1e-5, threshold))
+    danger = value > threshold
+    active_col = C_RED if danger else color
+
+    cv2.putText(canvas, title, (x + 14, y + 22), cv2.FONT_HERSHEY_SIMPLEX, 0.48, C_WHITE, 1, cv2.LINE_AA)
+    val_txt = f"{unit_tag}: {value:.2f} / {threshold:.2f}"
+    cv2.putText(canvas, val_txt, (x + w - 160, y + 22), cv2.FONT_HERSHEY_SIMPLEX, 0.44, active_col, 1, cv2.LINE_AA)
+
+    gx1, gy1, gx2, gy2 = x + 14, y + 32, x + w - 14, y + h - 30
+    cv2.rectangle(canvas, (gx1, gy1), (gx2, gy2), (18, 24, 34), -1)
+    cv2.rectangle(canvas, (gx1, gy1), (gx2, gy2), (48, 60, 76), 1)
+
+    th_y = int(gy2 - (gy2 - gy1) * 0.74)
+    for dx in range(gx1 + 2, gx2 - 4, 10):
+        cv2.line(canvas, (dx, th_y), (min(dx + 5, gx2), th_y), (40, 45, 190), 1)
+
+    if len(history) >= 2:
+        pts = []
+        n = len(history)
+        span_x = gx2 - gx1
+        span_y = gy2 - gy1
+        for i, v in enumerate(history):
+            px = int(gx1 + (i / max(1, n - 1)) * span_x)
+            norm_v = min(1.0, (v / max(1e-5, threshold)) * 0.74)
+            py = int(gy2 - norm_v * span_y)
+            pts.append([px, py])
+        poly = np.array(pts, dtype=np.int32)
+        cv2.polylines(canvas, [poly], False, active_col, 2, cv2.LINE_AA)
+        cv2.polylines(glow, [poly], False, active_col, 2, cv2.LINE_AA)
+
+    bx, by, bw, bh = x + 14, y + h - 22, w - 28, 11
+    segs = 20
+    seg_w = (bw - (segs - 1) * 3) // segs
+    filled = int(round(min(1.0, ratio) * segs))
+    for i in range(segs):
+        sx = bx + i * (seg_w + 3)
         if i < filled:
-            c = C_RED if i >= segments - 4 else color
-            cv2.rectangle(canvas, (sx, y), (sx + seg_w, y + h), c, -1)
-            cv2.rectangle(glow, (sx, y), (sx + seg_w, y + h), c, -1)
+            sc = C_RED if i >= segs - 4 else color
+            cv2.rectangle(canvas, (sx, by), (sx + seg_w, by + bh), sc, -1)
+            cv2.rectangle(glow, (sx, by), (sx + seg_w, by + bh), sc, -1)
         else:
-            cv2.rectangle(canvas, (sx, y), (sx + seg_w, y + h), (42, 46, 58), -1)
+            cv2.rectangle(canvas, (sx, by), (sx + seg_w, by + bh), (34, 42, 54), -1)
 
 
-def draw_eye_reticle(canvas, glow, cx, cy, r, color, now):
-    r = max(14, int(r))
-    # Corner arcs
-    rot = int((now * 110) % 360)
-    for start_deg in (0, 90, 180, 270):
-        cv2.ellipse(canvas, (cx, cy), (r, r), 0, start_deg + rot, start_deg + rot + 45, color, 2, cv2.LINE_AA)
-        cv2.ellipse(glow, (cx, cy), (r, r), 0, start_deg + rot, start_deg + rot + 45, color, 2, cv2.LINE_AA)
-    cv2.circle(canvas, (cx, cy), 2, color, -1)
+def draw_face_hud(canvas, glow, eye_centers, face_bbox, color, status_tag, now):
+    if face_bbox is not None:
+        x1, y1, x2, y2 = face_bbox
+        c = 18
+        for (px, py, dx, dy) in [(x1, y1, 1, 1), (x2, y1, -1, 1), (x1, y2, 1, -1), (x2, y2, -1, -1)]:
+            cv2.line(canvas, (px, py), (px + dx * c, py), color, 2, cv2.LINE_AA)
+            cv2.line(canvas, (px, py), (px, py + dy * c), color, 2, cv2.LINE_AA)
+            cv2.line(glow, (px, py), (px + dx * c, py), color, 2, cv2.LINE_AA)
+            cv2.line(glow, (px, py), (px, py + dy * c), color, 2, cv2.LINE_AA)
+        cv2.putText(canvas, status_tag, (x1, max(185, y1 - 8)),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.48, color, 1, cv2.LINE_AA)
+
+    rot = int((now * 120) % 360)
+    for ex, ey, er in eye_centers:
+        r = max(14, int(er))
+        for start_deg in (0, 90, 180, 270):
+            cv2.ellipse(canvas, (ex, ey), (r, r), 0, start_deg + rot, start_deg + rot + 42, color, 2, cv2.LINE_AA)
+            cv2.ellipse(glow, (ex, ey), (r, r), 0, start_deg + rot, start_deg + rot + 42, color, 2, cv2.LINE_AA)
+        cv2.circle(canvas, (ex, ey), 2, C_WHITE, -1)
 
 
-def apply_glitch(frame, intensity=10):
-    h, w = frame.shape[:2]
+def draw_ghost_anchor(canvas, anchor, w, h):
+    for a, b in [(11, 13), (13, 15), (12, 14), (14, 16), (11, 12)]:
+        if a in anchor and b in anchor:
+            pa = (int(anchor[a][0] * w), int(anchor[a][1] * h))
+            pb = (int(anchor[b][0] * w), int(anchor[b][1] * h))
+            cv2.line(canvas, pa, pb, (80, 80, 160), 1, cv2.LINE_AA)
+    for pt in anchor.values():
+        px, py = int(pt[0] * w), int(pt[1] * h)
+        cv2.circle(canvas, (px, py), 4, (90, 90, 190), 1, cv2.LINE_AA)
+
+
+def apply_glitch(frame, intensity=14):
+    h, _ = frame.shape[:2]
     b, g, r = cv2.split(frame)
-    shift = random.randint(4, intensity)
-    r_shifted = np.roll(r, shift, axis=1)
-    b_shifted = np.roll(b, -shift, axis=1)
-    out = cv2.merge([b_shifted, g, r_shifted])
-
-    # Horizontal slice tears
-    for _ in range(4):
-        sy = random.randint(0, h - 25)
+    shift = random.randint(5, intensity)
+    out = cv2.merge([np.roll(b, -shift, axis=1), g, np.roll(r, shift, axis=1)])
+    for _ in range(5):
+        sy = random.randint(0, h - 24)
         sh = random.randint(6, 20)
-        dx = random.randint(-28, 28)
-        out[sy:sy + sh] = np.roll(out[sy:sy + sh], dx, axis=1)
+        out[sy:sy + sh] = np.roll(out[sy:sy + sh], random.randint(-30, 30), axis=1)
     return out
 
 
@@ -258,10 +347,10 @@ def main():
     )
 
     cap = cv2.VideoCapture(0)
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, TARGET_W)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, TARGET_H)
 
-    win_name = "DON'T BLINK: SECURITY VAULT"
+    win_name = "DON'T BLINK: SECURITY VAULT // TACTICAL HUD"
     cv2.namedWindow(win_name, cv2.WINDOW_NORMAL)
     fullscreen = False
 
@@ -278,21 +367,31 @@ def main():
     score = 0.0
     combo = 1.0
     alarms = 0
+    blink_frames = 0
+    move_frames = 0
+    face_lost_frames = 0
     agent_counter = len(load_leaderboard()) + 1
     last_player_name = ""
 
+    pose_smooth = {}
     prev_wrists = None
-    freeze_anchor = None
+    freeze_anchor = {}
     alarm_flash_until = 0.0
     alarm_reason = ""
     cooldown_until = 0.0
 
+    open_eye_samples = deque(maxlen=45)
+    blink_hist = deque([0.0] * 60, maxlen=60)
+    move_hist = deque([0.0] * 60, maxlen=60)
+
     particles = []
     popups = []
-    vignette = None
+    vignette = build_vignette_mask(TARGET_W, TARGET_H)
 
     start_ts = time.perf_counter()
     prev_time = start_ts
+    fps_ema = 30.0
+    frame_idx = 0
 
     while True:
         ret, frame = cap.read()
@@ -300,13 +399,15 @@ def main():
             break
 
         frame = cv2.flip(frame, 1)
-        h, w = frame.shape[:2]
-        if vignette is None or vignette.shape[0] != h or vignette.shape[1] != w:
-            vignette = build_vignette_mask(w, h)
+        if frame.shape[1] != TARGET_W or frame.shape[0] != TARGET_H:
+            frame = cv2.resize(frame, (TARGET_W, TARGET_H), interpolation=cv2.INTER_LINEAR)
+        h, w = TARGET_H, TARGET_W
 
         now = time.perf_counter()
         dt = min(0.05, max(0.001, now - prev_time))
         prev_time = now
+        fps_ema = fps_ema * 0.9 + (1.0 / dt) * 0.1
+        frame_idx += 1
         ts_ms = int((now - start_ts) * 1000) + 1
 
         rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
@@ -315,97 +416,151 @@ def main():
         face_res = face_landmarker.detect_for_video(mp_img, ts_ms)
         pose_res = pose_landmarker.detect_for_video(mp_img, ts_ms)
 
-        # Cinematic dark vignette base
-        canvas = (frame.astype(np.float32) * vignette * 0.78).astype(np.uint8)
-        # Subtle scanlines every 4 rows
-        canvas[::4, :, :] = (canvas[::4, :, :] * 0.88).astype(np.uint8)
+        canvas = (frame.astype(np.float32) * vignette * 0.72).astype(np.uint8)
+        canvas[::4, :, :] = (canvas[::4, :, :] * 0.86).astype(np.uint8)
         glow = np.zeros_like(canvas)
 
-        # --- Face & Eye Extraction ---
-        blink_score = 0.0
+        # --- Face & Auto-Calibrated Blink Extraction ---
+        raw_blink = 0.0
         face_detected = False
         eye_centers = []
+        face_bbox = None
+
         if face_res.face_blendshapes:
             face_detected = True
             bs = {c.category_name: c.score for c in face_res.face_blendshapes[0]}
-            blink_score = max(bs.get("eyeBlinkLeft", 0.0), bs.get("eyeBlinkRight", 0.0))
+            bl = bs.get("eyeBlinkLeft", 0.0)
+            br = bs.get("eyeBlinkRight", 0.0)
+            avg_b = 0.5 * (bl + br)
+            max_b = max(bl, br)
+            raw_blink = 0.6 * avg_b + 0.4 * max_b
+
+            # Sample resting open-eye baseline outside WATCH phase
+            if state != "PLAYING" or phase != "WATCH":
+                open_eye_samples.append(raw_blink)
+
+        blink_baseline = (
+            min(0.22, float(np.percentile(open_eye_samples, 20)))
+            if len(open_eye_samples) >= 10 else 0.0
+        )
+        blink_score = max(0.0, raw_blink - blink_baseline)
 
         if face_res.face_landmarks:
             flm = face_res.face_landmarks[0]
-            # Left eye (33, 133), Right eye (362, 263)
+            xs = [p.x * w for p in flm]
+            ys = [p.y * h for p in flm]
+            pad = 16
+            face_bbox = (
+                max(10, int(min(xs)) - pad),
+                max(175, int(min(ys)) - pad),
+                min(w - 10, int(max(xs)) + pad),
+                min(h - 10, int(max(ys)) + pad),
+            )
             for a, b in [(33, 133), (362, 263)]:
                 ex = int((flm[a].x + flm[b].x) * 0.5 * w)
                 ey = int((flm[a].y + flm[b].y) * 0.5 * h)
                 er = math.hypot((flm[a].x - flm[b].x) * w, (flm[a].y - flm[b].y) * h) * 0.72
                 eye_centers.append((ex, ey, er))
 
-        # --- Pose & Wrist Extraction ---
-        pose_pts = None
+        # --- Pose Extraction with EMA Smoothing & Shoulder-Width Scale ---
+        pose_map = {}
         wrist_speed = 0.0
         wrist_pixels = []
+        body_scale = 0.22
+
         if pose_res.pose_landmarks:
             lm = pose_res.pose_landmarks[0]
             tracked_ids = [0, 11, 12, 13, 14, 15, 16]
-            pose_pts = np.array([[lm[i].x, lm[i].y] for i in tracked_ids], dtype=np.float32)
+            for i in tracked_ids:
+                vis = lm[i].visibility if lm[i].visibility is not None else 1.0
+                if vis > 0.65:
+                    raw_pt = np.array([lm[i].x, lm[i].y], dtype=np.float32)
+                    if i in pose_smooth:
+                        pose_smooth[i] = POSE_EMA_ALPHA * raw_pt + (1.0 - POSE_EMA_ALPHA) * pose_smooth[i]
+                    else:
+                        pose_smooth[i] = raw_pt
+                    pose_map[i] = pose_smooth[i]
+                elif i in pose_smooth:
+                    del pose_smooth[i]
 
-            wrists = np.array([[lm[15].x, lm[15].y], [lm[16].x, lm[16].y]], dtype=np.float32)
-            wrist_pixels = [(int(lm[15].x * w), int(lm[15].y * h)), (int(lm[16].x * w), int(lm[16].y * h))]
-            if prev_wrists is not None:
-                wrist_speed = float(np.linalg.norm(wrists - prev_wrists, axis=1).sum())
-            prev_wrists = wrists
+            if 11 in pose_map and 12 in pose_map:
+                sw = float(np.linalg.norm(pose_map[11] - pose_map[12]))
+                body_scale = max(0.10, min(0.50, sw))
 
-            # Neon cyber-skeleton overlay
+            if 15 in pose_map and 16 in pose_map:
+                wrists = np.stack([pose_map[15], pose_map[16]], axis=0)
+                wrist_pixels = [
+                    (int(pose_map[15][0] * w), int(pose_map[15][1] * h)),
+                    (int(pose_map[16][0] * w), int(pose_map[16][1] * h)),
+                ]
+                if prev_wrists is not None:
+                    wrist_speed = float(np.linalg.norm(wrists - prev_wrists, axis=1).sum())
+                prev_wrists = wrists
+            else:
+                prev_wrists = None
+
             skel_col = C_GOLD if (state == "PLAYING" and phase == "LOOT" and combo >= 2.0) else (
                 C_GREEN if phase == "LOOT" else (C_AMBER if phase == "WARNING" else C_RED)
             )
             for a, b in [(11, 13), (13, 15), (12, 14), (14, 16), (11, 12)]:
-                pa = (int(lm[a].x * w), int(lm[a].y * h))
-                pb = (int(lm[b].x * w), int(lm[b].y * h))
-                cv2.line(canvas, pa, pb, C_WHITE, 2, cv2.LINE_AA)
-                cv2.line(glow, pa, pb, skel_col, 7, cv2.LINE_AA)
-            for wx, wy in wrist_pixels:
-                cv2.circle(canvas, (wx, wy), 8, C_WHITE, -1, cv2.LINE_AA)
-                cv2.circle(glow, (wx, wy), 15, skel_col, -1, cv2.LINE_AA)
+                if a in pose_map and b in pose_map:
+                    pa = (int(pose_map[a][0] * w), int(pose_map[a][1] * h))
+                    pb = (int(pose_map[b][0] * w), int(pose_map[b][1] * h))
+                    cv2.line(canvas, pa, pb, C_WHITE, 2, cv2.LINE_AA)
+                    cv2.line(glow, pa, pb, skel_col, 6, cv2.LINE_AA)
+            for jid in (11, 12, 13, 14, 15, 16):
+                if jid in pose_map:
+                    jx, jy = int(pose_map[jid][0] * w), int(pose_map[jid][1] * h)
+                    cv2.circle(canvas, (jx, jy), 6, skel_col, 2, cv2.LINE_AA)
+                    cv2.circle(canvas, (jx, jy), 2, C_WHITE, -1)
+                    if jid in (15, 16):
+                        cv2.circle(glow, (jx, jy), 14, skel_col, 2, cv2.LINE_AA)
+        else:
+            pose_smooth.clear()
+            prev_wrists = None
 
-        # Top header bar
-        draw_glass_panel(canvas, 0, 0, w, 168, C_CYAN if state != "PLAYING" else (
+        accent_col = C_CYAN if state != "PLAYING" else (
             C_GREEN if phase == "LOOT" else (C_AMBER if phase == "WARNING" else C_RED)
-        ), alpha=0.82, corner=24)
+        )
+
+        draw_chamfer_panel(canvas, glow, 8, 8, w - 8, 166, accent_col, alpha=0.84, cut=18)
+        draw_tactical_chrome(canvas, glow, w, h, now, fps_ema, frame_idx, accent_col)
+
+        move_delta = 0.0
 
         # --- State Machine ---
         if state == "ATTRACT":
             target_px = math.sin(now * 1.8) * 68.0
             pupil_offset_x += (target_px - pupil_offset_x) * min(1.0, dt * 8.0)
             lid_open += (1.0 - lid_open) * min(1.0, dt * 8.0)
-            draw_cyber_eye(canvas, glow, w // 2, 84, "LOOT", pupil_offset_x, lid_open, now)
+            draw_cyber_eye(canvas, glow, w // 2, 86, "LOOT", pupil_offset_x, lid_open, now)
+            draw_face_hud(canvas, glow, eye_centers, face_bbox, C_CYAN, "BIO-SCAN // STANDBY", now)
 
-            # Title Card
-            draw_glass_panel(canvas, w // 2 - 390, 195, w // 2 + 390, 415, C_CYAN, alpha=0.72, corner=20)
-            cv2.putText(canvas, "DON'T BLINK: VAULT HEIST", (w // 2 - 335, 255),
-                        cv2.FONT_HERSHEY_DUPLEX, 1.35, C_CYAN, 3, cv2.LINE_AA)
-            cv2.putText(glow, "DON'T BLINK: VAULT HEIST", (w // 2 - 335, 255),
-                        cv2.FONT_HERSHEY_DUPLEX, 1.35, C_CYAN, 5, cv2.LINE_AA)
+            draw_chamfer_panel(canvas, glow, w // 2 - 405, 192, w // 2 + 405, 412, C_CYAN, alpha=0.76, cut=20)
+            cv2.putText(canvas, "DON'T BLINK // VAULT HEIST", (w // 2 - 335, 252),
+                        cv2.FONT_HERSHEY_DUPLEX, 1.32, C_CYAN, 3, cv2.LINE_AA)
+            cv2.putText(glow, "DON'T BLINK // VAULT HEIST", (w // 2 - 335, 252),
+                        cv2.FONT_HERSHEY_DUPLEX, 1.32, C_CYAN, 5, cv2.LINE_AA)
 
-            cv2.putText(canvas, "GREEN EYE  >>  WAVE HANDS TO STEAL GOLD", (w // 2 - 295, 308),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.78, C_GREEN, 2, cv2.LINE_AA)
-            cv2.putText(canvas, "RED EYE    >>  FREEZE & DO NOT BLINK!", (w // 2 - 295, 344),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.78, C_RED, 2, cv2.LINE_AA)
+            cv2.putText(canvas, "[01] GREEN EYE  >>  PUMP HANDS TO SIPHON GOLD (UP TO 3.0x)", (w // 2 - 340, 304),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.66, C_GREEN, 2, cv2.LINE_AA)
+            cv2.putText(canvas, "[02] RED EYE    >>  FREEZE BODY & HOLD BLINK LOCK", (w // 2 - 340, 338),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.66, C_RED, 2, cv2.LINE_AA)
 
-            # Pulsing start prompt
-            pulse = 0.6 + 0.4 * math.sin(now * 5.0)
+            pulse = 0.55 + 0.45 * math.sin(now * 5.0)
             p_col = tuple(int(c * pulse) for c in C_WHITE)
-            cv2.putText(canvas, "PRESS [SPACE] TO START 35s HEIST", (w // 2 - 250, 392),
-                        cv2.FONT_HERSHEY_DUPLEX, 0.85, p_col, 2, cv2.LINE_AA)
+            cv2.putText(canvas, ">> PRESS [SPACE] TO INITIATE 35s BREACH <<", (w // 2 - 285, 388),
+                        cv2.FONT_HERSHEY_DUPLEX, 0.78, p_col, 2, cv2.LINE_AA)
 
             board = load_leaderboard()
             if board:
-                draw_glass_panel(canvas, w // 2 - 260, 440, w // 2 + 260, 675, C_GOLD, alpha=0.78, corner=18)
-                cv2.putText(canvas, "STALL TOP 5 LEADERBOARD", (w // 2 - 178, 478),
-                            cv2.FONT_HERSHEY_DUPLEX, 0.8, C_GOLD, 2, cv2.LINE_AA)
+                draw_chamfer_panel(canvas, glow, w // 2 - 270, 436, w // 2 + 270, 682, C_GOLD, alpha=0.80, cut=18)
+                cv2.putText(canvas, "TOP 5 VAULT BREACHERS", (w // 2 - 165, 474),
+                            cv2.FONT_HERSHEY_DUPLEX, 0.78, C_GOLD, 2, cv2.LINE_AA)
                 for idx, entry in enumerate(board):
                     row_col = C_GOLD if idx == 0 else C_WHITE
-                    line = f"#{idx + 1}   {entry['name']}      ${entry['score']:,}"
-                    cv2.putText(canvas, line, (w // 2 - 190, 522 + idx * 32),
+                    line = f"0{idx + 1} // {entry['name']:<10}  ${entry['score']:,}"
+                    cv2.putText(canvas, line, (w // 2 - 205, 518 + idx * 33),
                                 cv2.FONT_HERSHEY_SIMPLEX, 0.74, row_col, 2, cv2.LINE_AA)
 
         elif state == "PLAYING":
@@ -423,147 +578,177 @@ def main():
                     phase_start = now
                     if phase == "LOOT":
                         phase = "WARNING"
-                        phase_dur = 0.85
+                        phase_dur = 0.80
                     elif phase == "WARNING":
                         phase = "WATCH"
-                        phase_dur = random.uniform(2.2, 3.6)
-                        freeze_anchor = pose_pts.copy() if pose_pts is not None else None
+                        phase_dur = random.uniform(2.5, 4.0)
+                        freeze_anchor = {k: v.copy() for k, v in pose_map.items()}
+                        blink_frames = 0
+                        move_frames = 0
+                        face_lost_frames = 0
                         combo = 1.0
                     elif phase == "WATCH":
                         phase = "LOOT"
-                        phase_dur = random.uniform(2.5, 4.0)
+                        phase_dur = random.uniform(2.4, 3.8)
                         look_dir = random.choice([-1, 1])
 
-                # Smooth eye animation
-                target_px = 0.0 if phase == "WATCH" else (look_dir * 20.0 if phase == "WARNING" else look_dir * 72.0)
-                target_lid = 0.72 if phase == "WARNING" else 1.0
-                pupil_offset_x += (target_px - pupil_offset_x) * min(1.0, dt * 11.0)
+                target_px = 0.0 if phase == "WATCH" else (look_dir * 22.0 if phase == "WARNING" else look_dir * 72.0)
+                target_lid = 0.70 if phase == "WARNING" else 1.0
+                pupil_offset_x += (target_px - pupil_offset_x) * min(1.0, dt * 12.0)
                 lid_open += (target_lid - lid_open) * min(1.0, dt * 10.0)
-                eye_pos = draw_cyber_eye(canvas, glow, w // 2, 84, phase, pupil_offset_x, lid_open, now)
+                eye_pos = draw_cyber_eye(canvas, glow, w // 2, 86, phase, pupil_offset_x, lid_open, now)
 
-                move_delta = 0.0
-                phase_col = C_GREEN if phase == "LOOT" else (C_AMBER if phase == "WARNING" else C_RED)
-
-                # Neon perimeter frame
-                cv2.rectangle(glow, (4, 4), (w - 4, h - 4), phase_col, 6)
-                cv2.rectangle(canvas, (4, 4), (w - 4, h - 4), phase_col, 2)
+                cv2.rectangle(glow, (4, 4), (w - 4, h - 4), accent_col, 5)
 
                 if phase == "LOOT":
+                    blink_frames = 0
+                    move_frames = 0
+                    face_lost_frames = 0
                     if wrist_speed > 0.015:
                         combo = min(3.0, combo + dt * 0.85)
                         gained = wrist_speed * 2600.0 * combo
                         score += gained
-                        # Spawn gold particles flying from wrists toward score HUD
                         for wx, wy in wrist_pixels:
                             for _ in range(2):
                                 particles.append(Particle(
-                                    wx + random.randint(-12, 12),
-                                    wy + random.randint(-12, 12),
+                                    wx + random.randint(-10, 10),
+                                    wy + random.randint(-10, 10),
                                     random.uniform(-160, 160),
                                     random.uniform(-220, -40),
                                     C_GOLD if combo < 2.2 else C_CYAN,
                                     random.randint(3, 6),
-                                    random.uniform(0.45, 0.75),
-                                    target=(150, 60),
+                                    random.uniform(0.45, 0.72),
+                                    target=(155, 85),
                                 ))
                         if random.random() < 0.22 and wrist_pixels:
                             wx, wy = random.choice(wrist_pixels)
-                            popups.append(FloatingText(wx - 30, wy - 20, f"+${int(gained)}", C_GOLD, 0.75, 0.65))
+                            popups.append(FloatingText(wx - 30, wy - 20, f"+${int(gained)}", C_GOLD, 0.72, 0.65))
                     else:
                         combo = max(1.0, combo - dt * 1.2)
-                    banner = f"STEAL GOLD!  {combo:.1f}x COMBO"
+                    banner = f"SIPHONING GOLD // {combo:.1f}x MULTIPLIER"
+                    draw_face_hud(canvas, glow, eye_centers, face_bbox, C_CYAN, "ID: INTRUDER // UNDETECTED", now)
+
                 elif phase == "WARNING":
-                    banner = "WARNING! SCANNER ROTATING..."
+                    banner = "ALERT // SCANNER ROTATING TO TARGET"
+                    draw_face_hud(canvas, glow, eye_centers, face_bbox, C_AMBER, "BIO-LOCK // ACQUIRING...", now)
+
                 else:
-                    banner = "FREEZE! DO NOT BLINK!"
-                    # Laser targeting beams from cyber-eye to player's eyes
-                    for ex, ey, er in eye_centers:
+                    # Horizontal laser scanner sweep
+                    sweep_y = int(175 + ((math.sin(now * 7.2) + 1.0) * 0.5) * (h - 320))
+                    cv2.line(canvas, (14, sweep_y), (w - 14, sweep_y), (170, 170, 255), 1)
+                    cv2.line(glow, (14, sweep_y), (w - 14, sweep_y), C_RED, 4)
+
+                    for ex, ey, _ in eye_centers:
                         cv2.line(glow, eye_pos, (ex, ey), C_RED, 5, cv2.LINE_AA)
-                        cv2.line(canvas, eye_pos, (ex, ey), (180, 180, 255), 1, cv2.LINE_AA)
-                        draw_eye_reticle(canvas, glow, ex, ey, er + 6, C_RED, now)
+                        cv2.line(canvas, eye_pos, (ex, ey), (190, 190, 255), 1, cv2.LINE_AA)
 
-                    if pose_pts is not None:
-                        if freeze_anchor is None:
-                            freeze_anchor = pose_pts.copy()
-                        else:
-                            move_delta = float(np.linalg.norm(pose_pts - freeze_anchor, axis=1).mean())
+                    if p_elapsed < WATCH_GRACE_SEC:
+                        banner = "LOCKING BIOMETRICS // HOLD STILL"
+                        freeze_anchor = {k: v.copy() for k, v in pose_map.items()}
+                        blink_frames = 0
+                        move_frames = 0
+                        face_lost_frames = 0
+                        draw_face_hud(canvas, glow, eye_centers, face_bbox, C_AMBER, "BIO-LOCK // CALIBRATING", now)
+                    else:
+                        banner = "LOCKED // FREEZE & DO NOT BLINK"
+                        draw_ghost_anchor(canvas, freeze_anchor, w, h)
+                        draw_face_hud(canvas, glow, eye_centers, face_bbox, C_RED, "BIO-LOCK // ARMED", now)
 
-                    if now > cooldown_until:
-                        triggered = False
-                        if face_detected and blink_score > BLINK_THRESHOLD:
-                            alarm_reason = "BLINK DETECTED! -25% LOOT"
-                            triggered = True
-                        elif move_delta > MOVE_THRESHOLD:
-                            alarm_reason = "MOTION DETECTED! -25% LOOT"
-                            triggered = True
+                        # Peak single-joint displacement normalized by shoulder width
+                        worst_joint = None
+                        joint_deltas = {}
+                        for k in pose_map:
+                            if k in freeze_anchor:
+                                joint_deltas[k] = float(np.linalg.norm(pose_map[k] - freeze_anchor[k])) / body_scale
+                        if joint_deltas:
+                            worst_joint, move_delta = max(joint_deltas.items(), key=lambda kv: kv[1])
+                            # Highlight joint approaching or exceeding motion limit
+                            if move_delta > MOVE_THRESHOLD * 0.70 and worst_joint in pose_map:
+                                jx, jy = int(pose_map[worst_joint][0] * w), int(pose_map[worst_joint][1] * h)
+                                cv2.circle(canvas, (jx, jy), 18, C_RED, 2, cv2.LINE_AA)
+                                cv2.circle(glow, (jx, jy), 22, C_RED, 3, cv2.LINE_AA)
+                        elif pose_map:
+                            freeze_anchor = {k: v.copy() for k, v in pose_map.items()}
 
-                        if triggered:
-                            alarms += 1
-                            lost = int(score * 0.25)
-                            score *= 0.75
-                            alarm_flash_until = now + 1.05
-                            cooldown_until = now + 1.4
-                            popups.append(FloatingText(w // 2 - 90, h // 2 - 50, f"-${lost:,}", C_RED, 1.3, 1.0))
-                            if pose_pts is not None:
-                                freeze_anchor = pose_pts.copy()
+                        blink_frames = blink_frames + 1 if (face_detected and blink_score > BLINK_THRESHOLD) else 0
+                        move_frames = move_frames + 1 if (move_delta > MOVE_THRESHOLD) else 0
+                        face_lost_frames = face_lost_frames + 1 if not face_detected else 0
 
-                # Eye reticles in non-WATCH phases (cool cyan biometric lock)
-                if phase != "WATCH":
-                    r_col = C_AMBER if phase == "WARNING" else C_CYAN
-                    for ex, ey, er in eye_centers:
-                        draw_eye_reticle(canvas, glow, ex, ey, er + 4, r_col, now)
+                        if now > cooldown_until:
+                            triggered = False
+                            if blink_frames >= BLINK_CONFIRM_FRAMES:
+                                alarm_reason = "ERR_BLINK // -25% LOOT"
+                                triggered = True
+                            elif move_frames >= MOVE_CONFIRM_FRAMES:
+                                alarm_reason = "ERR_MOTION // -25% LOOT"
+                                triggered = True
+                            elif face_lost_frames >= FACE_LOST_MAX_FRAMES:
+                                alarm_reason = "ERR_FACE_HIDDEN // -25% LOOT"
+                                triggered = True
 
-                # Phase Banner Pill
-                draw_glass_panel(canvas, w // 2 - 240, 178, w // 2 + 240, 224, phase_col, alpha=0.72, corner=10)
-                cv2.putText(canvas, banner, (w // 2 - 205, 210),
-                            cv2.FONT_HERSHEY_DUPLEX, 0.82, phase_col, 2, cv2.LINE_AA)
+                            if triggered:
+                                alarms += 1
+                                lost = int(score * 0.25)
+                                score *= 0.75
+                                alarm_flash_until = now + 1.05
+                                cooldown_until = now + 1.35
+                                blink_frames = 0
+                                move_frames = 0
+                                face_lost_frames = 0
+                                popups.append(FloatingText(w // 2 - 90, h // 2 - 50, f"-${lost:,}", C_RED, 1.3, 1.0))
+                                freeze_anchor = {k: v.copy() for k, v in pose_map.items()}
 
-                # Top-Left Loot HUD
-                cv2.putText(canvas, f"${int(score):,}", (36, 76),
+                draw_chamfer_panel(canvas, glow, w // 2 - 265, 174, w // 2 + 265, 218, accent_col, alpha=0.76, cut=10)
+                cv2.putText(canvas, banner, (w // 2 - 225, 203),
+                            cv2.FONT_HERSHEY_DUPLEX, 0.72, accent_col, 2, cv2.LINE_AA)
+
+                cv2.putText(canvas, f"${int(score):,}", (36, 102),
                             cv2.FONT_HERSHEY_DUPLEX, 1.55, C_GOLD, 3, cv2.LINE_AA)
-                cv2.putText(glow, f"${int(score):,}", (36, 76),
+                cv2.putText(glow, f"${int(score):,}", (36, 102),
                             cv2.FONT_HERSHEY_DUPLEX, 1.55, C_GOLD, 5, cv2.LINE_AA)
-                cv2.putText(canvas, f"ALARMS: {alarms}   MULTIPLIER: {combo:.1f}x", (38, 122),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.65, C_WHITE, 2, cv2.LINE_AA)
+                cv2.putText(canvas, f"ALARMS: {alarms:02d}   //   MULT: {combo:.1f}x", (38, 142),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.58, C_WHITE, 1, cv2.LINE_AA)
 
-                # Top-Right Countdown Timer + Progress Bar
-                t_col = C_WHITE if remaining > 8.0 else C_RED
-                cv2.putText(canvas, f"{remaining:04.1f}s", (w - 235, 78),
-                            cv2.FONT_HERSHEY_DUPLEX, 1.5, t_col, 3, cv2.LINE_AA)
-                bar_w = 220
+                t_col = C_CYAN if remaining > 8.0 else C_RED
+                cv2.putText(canvas, f"T-{remaining:04.1f}s", (w - 275, 100),
+                            cv2.FONT_HERSHEY_DUPLEX, 1.42, t_col, 3, cv2.LINE_AA)
+                bar_w = 240
                 rem_ratio = remaining / ROUND_DURATION
-                cv2.rectangle(canvas, (w - 255, 102), (w - 35, 118), (40, 44, 56), -1)
-                cv2.rectangle(canvas, (w - 255, 102), (w - 255 + int(bar_w * rem_ratio), 118), t_col, -1)
-                cv2.rectangle(glow, (w - 255, 102), (w - 255 + int(bar_w * rem_ratio), 118), t_col, -1)
+                cv2.rectangle(canvas, (w - 275, 122), (w - 35, 136), (32, 38, 50), -1)
+                cv2.rectangle(canvas, (w - 275, 122), (w - 275 + int(bar_w * rem_ratio), 136), t_col, -1)
+                cv2.rectangle(glow, (w - 275, 122), (w - 275 + int(bar_w * rem_ratio), 136), t_col, -1)
 
-                # Bottom Biometric Glass Panels
-                draw_glass_panel(canvas, 24, h - 88, 330, h - 18, C_CYAN, alpha=0.72, corner=12)
-                draw_segmented_meter(canvas, glow, 40, h - 50, 272, 20,
-                                     blink_score / BLINK_THRESHOLD, C_CYAN, "EYELID BLINK SENSOR")
+                blink_hist.append(blink_score)
+                move_hist.append(move_delta)
 
-                draw_glass_panel(canvas, w - 330, h - 88, w - 24, h - 18, C_GREEN, alpha=0.72, corner=12)
-                draw_segmented_meter(canvas, glow, w - 314, h - 50, 272, 20,
-                                     move_delta / MOVE_THRESHOLD, C_GREEN, "BODY MOTION SENSOR")
+                draw_biometric_widget(
+                    canvas, glow, 22, h - 134, 370, 114,
+                    blink_hist, blink_score, BLINK_THRESHOLD, C_CYAN, "OPTIC BLINK TELEMETRY", "BLINK"
+                )
+                draw_biometric_widget(
+                    canvas, glow, w - 392, h - 134, 370, 114,
+                    move_hist, move_delta, MOVE_THRESHOLD, C_GREEN, "PEAK JOINT DRIFT (SW)", "DRIFT"
+                )
 
         elif state == "GAMEOVER":
-            draw_cyber_eye(canvas, glow, w // 2, 84, "WATCH", 0.0, 1.0, now)
-            draw_glass_panel(canvas, w // 2 - 330, 200, w // 2 + 330, 585, C_GOLD, alpha=0.82, corner=24)
+            draw_cyber_eye(canvas, glow, w // 2, 86, "WATCH", 0.0, 1.0, now)
+            draw_chamfer_panel(canvas, glow, w // 2 - 340, 200, w // 2 + 340, 585, C_GOLD, alpha=0.84, cut=24)
 
-            cv2.putText(canvas, "HEIST COMPLETE", (w // 2 - 195, 268),
+            cv2.putText(canvas, "BREACH COMPLETE", (w // 2 - 205, 268),
                         cv2.FONT_HERSHEY_DUPLEX, 1.3, C_GOLD, 3, cv2.LINE_AA)
-            cv2.putText(glow, "HEIST COMPLETE", (w // 2 - 195, 268),
+            cv2.putText(glow, "BREACH COMPLETE", (w // 2 - 205, 268),
                         cv2.FONT_HERSHEY_DUPLEX, 1.3, C_GOLD, 5, cv2.LINE_AA)
 
-            cv2.putText(canvas, f"AGENT TAG:  {last_player_name}", (w // 2 - 205, 335),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.9, C_CYAN, 2, cv2.LINE_AA)
-            cv2.putText(canvas, f"TOTAL LOOT: ${int(score):,}", (w // 2 - 220, 405),
-                        cv2.FONT_HERSHEY_DUPLEX, 1.25, C_GREEN, 3, cv2.LINE_AA)
-            cv2.putText(canvas, f"ALARMS TRIGGERED: {alarms}", (w // 2 - 185, 462),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.85, C_RED, 2, cv2.LINE_AA)
-            cv2.putText(canvas, "PRESS [SPACE] FOR NEXT PLAYER  |  [R] LEADERBOARD", (w // 2 - 295, 540),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.68, C_WHITE, 2, cv2.LINE_AA)
+            cv2.putText(canvas, f"AGENT ID    ::  {last_player_name}", (w // 2 - 220, 336),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.86, C_CYAN, 2, cv2.LINE_AA)
+            cv2.putText(canvas, f"TOTAL LOOT  ::  ${int(score):,}", (w // 2 - 220, 402),
+                        cv2.FONT_HERSHEY_DUPLEX, 1.15, C_GREEN, 3, cv2.LINE_AA)
+            cv2.putText(canvas, f"ALARMS      ::  {alarms:02d}", (w // 2 - 220, 460),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.84, C_RED, 2, cv2.LINE_AA)
+            cv2.putText(canvas, "[SPACE] NEXT CHALLENGER   |   [R] LEADERBOARD", (w // 2 - 275, 540),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.66, C_WHITE, 2, cv2.LINE_AA)
 
-        # --- Update & Render Particles + Popups ---
+        # --- Particles & Floating Text ---
         alive_particles = []
         for p in particles:
             if p.update(dt):
@@ -583,22 +768,19 @@ def main():
                             cv2.FONT_HERSHEY_DUPLEX, ft.scale, ft.color, 2, cv2.LINE_AA)
         popups = alive_popups
 
-        # --- Fast Half-Res Additive Neon Bloom ---
+        # --- Half-Res Additive Neon Bloom ---
         small_glow = cv2.resize(glow, (w // 2, h // 2), interpolation=cv2.INTER_LINEAR)
-        small_glow = cv2.GaussianBlur(small_glow, (19, 19), 0)
-        bloom = cv2.resize(small_glow, (w, h), interpolation=cv2.INTER_LINEAR)
-        canvas = cv2.add(canvas, bloom)
+        small_glow = cv2.GaussianBlur(small_glow, (17, 17), 0)
+        canvas = cv2.add(canvas, cv2.resize(small_glow, (w, h), interpolation=cv2.INTER_LINEAR))
 
-        # --- Alarm Glitch & Screen Shake ---
+        # --- Alarm Glitch & Camera Shake ---
         if state == "PLAYING" and now < alarm_flash_until:
             canvas = apply_glitch(canvas, intensity=14)
-            sx, sy = random.randint(-12, 12), random.randint(-10, 10)
-            M = np.float32([[1, 0, sx], [0, 1, sy]])
+            M = np.float32([[1, 0, random.randint(-12, 12)], [0, 1, random.randint(-10, 10)]])
             canvas = cv2.warpAffine(canvas, M, (w, h))
-
             red_tint = np.full_like(canvas, (0, 0, 210))
-            canvas = cv2.addWeighted(canvas, 0.72, red_tint, 0.28, 0)
-            cv2.putText(canvas, alarm_reason, (w // 2 - 295, h // 2),
+            canvas = cv2.addWeighted(canvas, 0.74, red_tint, 0.26, 0)
+            cv2.putText(canvas, alarm_reason, (w // 2 - 275, h // 2),
                         cv2.FONT_HERSHEY_DUPLEX, 1.25, C_WHITE, 3, cv2.LINE_AA)
 
         cv2.imshow(win_name, canvas)
@@ -620,8 +802,15 @@ def main():
                 score = 0.0
                 combo = 1.0
                 alarms = 0
-                freeze_anchor = None
+                blink_frames = 0
+                move_frames = 0
+                face_lost_frames = 0
+                freeze_anchor = {}
                 alarm_flash_until = 0.0
+                blink_hist.clear()
+                blink_hist.extend([0.0] * 60)
+                move_hist.clear()
+                move_hist.extend([0.0] * 60)
                 particles.clear()
                 popups.clear()
         elif key == ord("r"):
