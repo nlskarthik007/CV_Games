@@ -1,0 +1,5 @@
+.venv/
+__pycache__/
+*.pyc
+*.task
+vault_leaderboard.json
